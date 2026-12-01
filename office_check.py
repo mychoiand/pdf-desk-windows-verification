@@ -31,7 +31,7 @@ def impress(result):
     binary=Path(os.environ["ProgramFiles"])/"LibreOffice/program/soffice.exe"
     profile=(result.parent/".office-test-profile").resolve()
     pipe="pdfdesk_qa_"+str(os.getpid())
-    proc=subprocess.Popen([str(binary),"-env:UserInstallation="+fileurl(profile),"--headless",
+    proc=subprocess.Popen([str(binary),"-env:UserInstallation="+fileurl(profile),
         "--norestore","--nofirststartwizard","--nodefault",
         "--accept=pipe,name="+pipe+";urp;StarOffice.ServiceManager"])
     local=uno.getComponentContext()
@@ -48,10 +48,16 @@ def impress(result):
             raise RuntimeError("Could not connect to the dedicated Impress instance.")
         desk=ctx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop",ctx)
         def open_deck(path):
-            document=desk.loadComponentFromURL(fileurl(path),"_blank",0,(prop("Hidden",True),))
+            document=desk.loadComponentFromURL(fileurl(path),"_blank",0,())
             assert document and document.supportsService("com.sun.star.presentation.PresentationDocument")
             assert document.DrawPages.Count==2
+            document.CurrentController.CurrentPage=document.DrawPages.getByIndex(0)
             return document
+        def capture(document, path):
+            document.CurrentController.Frame.ContainerWindow.toFront()
+            name=Path(uno.fileUrlToSystemPath(document.URL)).stem
+            subprocess.run(["py","-3.12",str(ROOT/"capture_impress.py"),name,str(path)],
+                check=True,timeout=45)
         def textshape(document, phrase):
             slide=document.DrawPages.getByIndex(0)
             matches=[shape for shape in slide if hasattr(shape,"String") and shape.String==phrase]
@@ -61,6 +67,7 @@ def impress(result):
             document.storeToURL(fileurl(path),(prop("FilterName","impress_pdf_Export"),prop("Overwrite",True)))
         doc=open_deck(result/"editable.pptx")
         render(doc,result/"office-before.pdf")
+        capture(doc,result/"impress-window-before.png")
         shape=textshape(doc,BEFORE)
         cursor=shape.createTextCursor()
         cursor.gotoStart(False)
@@ -74,11 +81,12 @@ def impress(result):
         doc=open_deck(out)
         textshape(doc,AFTER)
         render(doc,result/"office-after.pdf")
+        capture(doc,result/"impress-window-reopened.png")
         config=ctx.ServiceManager.createInstanceWithContext("com.sun.star.configuration.ConfigurationProvider",ctx)
         access=config.createInstanceWithArguments("com.sun.star.configuration.ConfigurationAccess",
             (prop("nodepath","/org.openoffice.Setup/Product"),))
         version=str(access.getByName("ooSetupVersionAboutBox"))
-        log(result,"LibreOffice Impress",version,slides=doc.DrawPages.Count)
+        log(result,"LibreOffice Impress",version,slides=doc.DrawPages.Count,visible_editor=True)
     finally:
         if doc is not None:
             doc.close(True)
