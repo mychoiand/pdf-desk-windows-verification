@@ -39,17 +39,23 @@ def capture(stem, target):
     ctypes.windll.user32.SetProcessDPIAware()
     deadline = time.monotonic() + 32
     maximized = None
+    last_frame = None
     while time.monotonic() < deadline:
         for hwnd in document_windows(stem):
             if maximized != hwnd:
                 win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
                 maximized = hwnd
             frame = ImageGrab.grab(window=hwnd)
+            if not shows_slide(frame) and win32gui.GetForegroundWindow() == hwnd:
+                frame = ImageGrab.grab(bbox=win32gui.GetWindowRect(hwnd), all_screens=True)
             if shows_slide(frame):
                 frame.save(target)
                 print(f"Captured {win32gui.GetWindowText(hwnd)} {frame.size}", flush=True)
                 return
+            last_frame = frame
         time.sleep(0.5)
+    if last_frame is not None:
+        last_frame.save(target.with_stem(target.stem + "-diagnostic"))
     raise RuntimeError(f"Could not capture the visible slide in the Impress window for {stem}")
 
 

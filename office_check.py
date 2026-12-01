@@ -21,6 +21,7 @@ def impress(result):
     import uno
     from com.sun.star.beans import PropertyValue
     from com.sun.star.connection import NoConnectException
+    from com.sun.star.util import CloseVetoException
     def prop(name,value):
         pair=PropertyValue()
         pair.Name=name
@@ -47,6 +48,16 @@ def impress(result):
         else:
             raise RuntimeError("Could not connect to the dedicated Impress instance.")
         desk=ctx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop",ctx)
+        config=ctx.ServiceManager.createInstanceWithContext("com.sun.star.configuration.ConfigurationProvider",ctx)
+        # Keep first-launch prompts out of this disposable GUI test profile.
+        for node, keys in (("/org.openoffice.Office.Common/Misc",("ShowTipOfTheDay","FirstRun")),
+                           ("/org.openoffice.Setup/Product",("WhatsNew","WhatsNewDialog"))):
+            settings=config.createInstanceWithArguments("com.sun.star.configuration.ConfigurationUpdateAccess",
+                (prop("nodepath",node),))
+            for key in keys:
+                if settings.hasByName(key):
+                    settings.replaceByName(key,False)
+            settings.commitChanges()
         def open_deck(path):
             document=desk.loadComponentFromURL(fileurl(path),"_blank",0,())
             assert document and document.supportsService("com.sun.star.presentation.PresentationDocument")
@@ -56,8 +67,12 @@ def impress(result):
         def capture(document, path):
             document.CurrentController.Frame.ContainerWindow.toFront()
             name=Path(uno.fileUrlToSystemPath(document.URL)).stem
+            # The UNO launcher sets its own Python home. The capture helper uses
+            # the runner's Python and its matching Pillow / Win32 installation.
+            child_env={key:value for key,value in os.environ.items()
+                       if key.upper() not in {"PYTHONHOME","PYTHONPATH"}}
             subprocess.run(["py","-3.12",str(ROOT/"capture_impress.py"),name,str(path)],
-                check=True,timeout=45)
+                check=True,timeout=45,env=child_env)
         def textshape(document, phrase):
             slide=document.DrawPages.getByIndex(0)
             matches=[shape for shape in slide if hasattr(shape,"String") and shape.String==phrase]
@@ -82,14 +97,16 @@ def impress(result):
         textshape(doc,AFTER)
         render(doc,result/"office-after.pdf")
         capture(doc,result/"impress-window-reopened.png")
-        config=ctx.ServiceManager.createInstanceWithContext("com.sun.star.configuration.ConfigurationProvider",ctx)
         access=config.createInstanceWithArguments("com.sun.star.configuration.ConfigurationAccess",
             (prop("nodepath","/org.openoffice.Setup/Product"),))
         version=str(access.getByName("ooSetupVersionAboutBox"))
         log(result,"LibreOffice Impress",version,slides=doc.DrawPages.Count,visible_editor=True)
     finally:
         if doc is not None:
-            doc.close(True)
+            try:
+                doc.close(True)
+            except CloseVetoException:
+                pass
         if desk is not None:
             desk.terminate()
         try:
