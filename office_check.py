@@ -1,0 +1,96 @@
+"""Edit the converted title in LibreOffice Impress, save, close, reopen and render."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+BEFORE = "워크숍 운영안"
+AFTER = "워크숍 결과표"
+
+
+def log(result, tool, version, **extra):
+    (result/"office.json").write_text(json.dumps(dict(application=tool, version=version,
+        before=BEFORE, after=AFTER, reopened=True, **extra), ensure_ascii=False, indent=2),
+        encoding="utf-8")
+
+
+def impress(result):
+    import uno
+    from com.sun.star.beans import PropertyValue
+    from com.sun.star.connection import NoConnectException
+    def prop(name,value):
+        pair=PropertyValue()
+        pair.Name=name
+        pair.Value=value
+        return pair
+    def fileurl(path):
+        return uno.systemPathToFileUrl(str(path))
+    binary=Path(os.environ["ProgramFiles"])/"LibreOffice/program/soffice.exe"
+    profile=(result.parent/".office-test-profile").resolve()
+    pipe="pdfdesk_qa_"+str(os.getpid())
+    proc=subprocess.Popen([str(binary),"-env:UserInstallation="+fileurl(profile),"--headless",
+        "--norestore","--nofirststartwizard","--nodefault",
+        "--accept=pipe,name="+pipe+";urp;StarOffice.ServiceManager"])
+    local=uno.getComponentContext()
+    resolver=local.ServiceManager.createInstanceWithContext("com.sun.star.bridge.UnoUrlResolver",local)
+    doc=desk=None
+    try:
+        for _ in range(120):
+            try:
+                ctx=resolver.resolve("uno:pipe,name="+pipe+";urp;StarOffice.ComponentContext")
+                break
+            except NoConnectException:
+                time.sleep(.25)
+        else:
+            raise RuntimeError("Could not connect to the dedicated Impress instance.")
+        desk=ctx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop",ctx)
+        def open_deck(path):
+            document=desk.loadComponentFromURL(fileurl(path),"_blank",0,(prop("Hidden",True),))
+            assert document and document.supportsService("com.sun.star.presentation.PresentationDocument")
+            assert document.DrawPages.Count==2
+            return document
+        def textshape(document, phrase):
+            slide=document.DrawPages.getByIndex(0)
+            matches=[shape for shape in slide if hasattr(shape,"String") and shape.String==phrase]
+            assert len(matches)==1, [str(s.String)[:75] for s in slide if hasattr(s,"String")]
+            return matches[0]
+        def render(document, path):
+            document.storeToURL(fileurl(path),(prop("FilterName","impress_pdf_Export"),prop("Overwrite",True)))
+        doc=open_deck(result/"editable.pptx")
+        render(doc,result/"office-before.pdf")
+        shape=textshape(doc,BEFORE)
+        cursor=shape.createTextCursor()
+        cursor.gotoStart(False)
+        cursor.gotoEnd(True)
+        cursor.setString(AFTER)
+        assert shape.String==AFTER
+        out=result/"edited-in-office.pptx"
+        doc.storeAsURL(fileurl(out),(prop("FilterName","Impress MS PowerPoint 2007 XML"),prop("Overwrite",True)))
+        doc.close(True)
+        doc=None
+        doc=open_deck(out)
+        textshape(doc,AFTER)
+        render(doc,result/"office-after.pdf")
+        config=ctx.ServiceManager.createInstanceWithContext("com.sun.star.configuration.ConfigurationProvider",ctx)
+        access=config.createInstanceWithArguments("com.sun.star.configuration.ConfigurationAccess",
+            (prop("nodepath","/org.openoffice.Setup/Product"),))
+        version=str(access.getByName("ooSetupVersionAboutBox"))
+        log(result,"LibreOffice Impress",version,slides=doc.DrawPages.Count)
+    finally:
+        if doc is not None:
+            doc.close(True)
+        if desk is not None:
+            desk.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+
+
+if __name__=="__main__":
+    if sys.platform!="win32":
+        raise SystemExit("Windows office verification only")
+    impress(ROOT/"results")
