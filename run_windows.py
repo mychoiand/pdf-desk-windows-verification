@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -19,6 +21,8 @@ import winreg
 from playwright.sync_api import expect, sync_playwright
 from pywinauto import Desktop
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "results"
@@ -28,6 +32,7 @@ EXE = "PDF-Desk-1.0.0-Windows-Setup.exe"
 EXPECTED = "9890301645ced752f696fa59b58f7e22ef6b69a7e9b1181240f895d3802b3cd9"
 FIXTURE = ROOT / "fixtures/workshop.pdf"
 PROFILE = Path(os.environ["LOCALAPPDATA"]) / "PDFDesk/WebProfile"
+DOWNLOADS = Path(os.environ["TEMP"]) / ("PDFDesk-exports-" + uuid.uuid4().hex)
 log = {"os": platform.platform(), "architecture": platform.machine(), "steps": []}
 
 
@@ -121,16 +126,55 @@ def save_dialog(target, pids):
         filename = dialog.child_window(auto_id="1001", control_type="Edit")
         save = dialog.child_window(auto_id="1", control_type="Button")
         if filename.exists(timeout=0.1) and save.exists(timeout=0.1):
-            filename.wrapper_object().set_edit_text(str(target))
+            edit = filename.wrapper_object()
+            edit.set_focus()
+            edit.set_edit_text(str(target))
+            print("Native Save As filename matches requested path:", edit.get_value() == str(target), flush=True)
             save.wrapper_object().invoke()
             return True
     return False
+
+
+def export_candidates(target):
+    # Chromium may save to Downloads under the suggested name or, under
+    # automation, a GUID. Only observe paths for this synthetic test.
+    stem = {"saved.pdf": ["workshop-편집", "saved"],
+            "editable.pptx": ["saved", "workshop-편집", "editable"]}[target.name]
+    names = {target.name, target.name + target.suffix}
+    names.update(s + target.suffix for s in stem)
+    home = Path.home()
+    folders = [OUT, ROOT, FIXTURE.parent, home/"Downloads", home/"Documents", home/"Desktop",
+               Path(os.environ["LOCALAPPDATA"])/"Programs/PDF Desk/web"]
+    paths = [folder/name for folder in folders for name in names]
+    if DOWNLOADS.exists():
+        paths.extend(file for file in DOWNLOADS.iterdir()
+                     if not file.name.startswith(".") and file.suffix not in {".crdownload", ".tmp"})
+    return {file: (file.stat().st_size, file.stat().st_mtime_ns) for file in paths if file.is_file()}
+
+
+def is_expected_export(path, suffix):
+    try:
+        if suffix == ".pdf":
+            pdf=PdfReader(path, strict=True)
+            return len(pdf.pages)==2 and "워크숍 운영안" in pdf.pages[0].extract_text()
+        with ZipFile(path) as deck:
+            return "ppt/slides/slide2.xml" in deck.namelist() and "ppt/slides/slide3.xml" not in deck.namelist()
+    except (OSError, ValueError, EOFError, RuntimeError, PdfReadError, BadZipFile):
+        return False
 
 
 def save_through_ui(page, button, filename, status):
     target = OUT / filename
     assert not target.exists(), target
     observed = []
+    before = export_candidates(target)
+    page.evaluate("""() => {
+      window.pdfDeskObservedDownload = null;
+      document.addEventListener('click', event => {
+        const link = event.target.closest?.('a[download]');
+        if (link) window.pdfDeskObservedDownload = link.download;
+      }, {capture:true});
+    }""")
     def on_download(download):
         observed.append(download)
     page.on("download", on_download)
@@ -138,6 +182,7 @@ def save_through_ui(page, button, filename, status):
         button.click()
         pids = own_edge_processes()
         selected = False
+        actual = target
         limit = time.monotonic() + 90
         while time.monotonic() < limit:
             if observed:
@@ -148,17 +193,34 @@ def save_through_ui(page, button, filename, status):
                 break
             if not selected:
                 selected = save_dialog(target,pids)
-            if selected and target.is_file() and target.stat().st_size:
-                method = "Windows Save As"
+            if status in page.locator("#status").inner_text():
+                for candidate, stamp in export_candidates(target).items():
+                    if before.get(candidate)==stamp or not stamp[0]:
+                        continue
+                    if is_expected_export(candidate,target.suffix):
+                        actual=candidate
+                        if candidate!=target:
+                            shutil.copyfile(candidate,target)
+                        method="Windows Save As" if selected else "file written by Edge"
+                        break
+                else:
+                    page.wait_for_timeout(150)
+                    continue
                 break
             page.wait_for_timeout(180)
         else:
+            record("save diagnostics", clicked_download=page.evaluate("window.pdfDeskObservedDownload"),
+                   has_picker=page.evaluate("typeof showSaveFilePicker==='function'"), native_dialog=selected,
+                   created=[f.name for f,s in export_candidates(target).items() if before.get(f)!=s])
+            page.screenshot(path=str(OUT/("save-error-"+target.suffix[1:]+".png")))
             raise AssertionError(f"Save did not finish: {filename}, " + page.locator("#status").inner_text())
         expect(page.locator("#status")).to_contain_text(status, timeout=60000)
-        record("saved through installed app", file=filename, method=method, bytes=target.stat().st_size)
+        record("saved through installed app", file=filename, method=method, actual_filename=actual.name,
+               clicked_download=page.evaluate("window.pdfDeskObservedDownload"), sha256=digest(target),
+               bytes=target.stat().st_size)
     finally:
         page.remove_listener("download", on_download)
-    return target
+    return actual
 
 
 def open_pdf(page, path, count):
@@ -173,7 +235,9 @@ def open_pdf(page, path, count):
 def test_editor(pw, exe):
     if own_edge_processes():
         raise RuntimeError("The PDF Desk profile is in use. Use a dedicated idle test account.")
+    DOWNLOADS.mkdir()
     with pw.chromium.launch_persistent_context(str(PROFILE), channel="msedge", headless=False,
+            downloads_path=str(DOWNLOADS),
             accept_downloads=True, viewport={"width":1280, "height":860},
             args=["--no-first-run","--no-default-browser-check","--disable-sync"]) as context:
         subprocess.run([str(exe)], check=True, timeout=30)
